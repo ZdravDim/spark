@@ -18,12 +18,13 @@
 package org.apache.spark.sql
 
 import java.io.File
+import java.math.{BigDecimal => JBigDecimal}
 import java.sql.Date
 import java.time.{Duration, LocalDateTime}
 
 import scala.concurrent.duration._
 
-import org.apache.spark.{SparkArithmeticException, SparkException, SparkRuntimeException, SparkUnsupportedOperationException, TaskContext, TaskKilledException}
+import org.apache.spark.{SparkArithmeticException, SparkException, SparkRuntimeException, TaskContext, TaskKilledException}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskStart}
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, CodegenObjectFactoryMode, Expression, GapFillNeighbors, GapFillRows, GenericInternalRow, Literal, WindowExpression}
@@ -1877,18 +1878,188 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("BFILL and LINEAR are not supported yet") {
-    // TODO(SPARK-62458): test the rows of BFILL and LINEAR once they can execute.
-    withReadings {
-      Seq("BFILL", "LINEAR").foreach { method =>
-        val query = "SELECT * FROM readings GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES " +
-          s"FILL (v $method))"
-        checkError(
-          exception = intercept[SparkUnsupportedOperationException](sql(query).collect()),
-          condition = "UNSUPPORTED_FEATURE.GAP_FILL",
-          sqlState = "0A000",
-          parameters = Map.empty)
+  test("BFILL takes the first non-NULL value after the gap") {
+    withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
+      // Only one of the two rows at half past midnight has a value, so their order does not matter.
+      checkAnswer(
+        sql("SELECT * FROM VALUES ('p', TIMESTAMP_NTZ '2026-01-01 00:00:00', 1), " +
+          "('p', TIMESTAMP_NTZ '2026-01-01 00:30:00', NULL), " +
+          "('p', TIMESTAMP_NTZ '2026-01-01 00:30:00', 7), " +
+          "('p', TIMESTAMP_NTZ '2026-01-01 01:00:00', NULL), " +
+          "('p', TIMESTAMP_NTZ '2026-01-01 01:30:00', NULL), " +
+          "('p', TIMESTAMP_NTZ '2026-01-01 02:00:00', 9), " +
+          "('q', TIMESTAMP_NTZ '2026-01-01 00:00:00', 5), " +
+          "('q', TIMESTAMP_NTZ '2026-01-01 00:30:00', NULL) AS t(p, ts, v) " +
+          "GAP FILL (PARTITION BY p ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES FILL (v BFILL) " +
+          "IS_GENERATED) WHERE is_generated"),
+        Seq(
+          Row("p", ntz("2026-01-01 00:15:00"), 7, true),
+          Row("p", ntz("2026-01-01 00:45:00"), 9, true),
+          Row("p", ntz("2026-01-01 01:15:00"), 9, true),
+          Row("p", ntz("2026-01-01 01:45:00"), 9, true),
+          // No value comes after the last gap of the partition.
+          Row("q", ntz("2026-01-01 00:15:00"), null, true)))
+    }
+  }
+
+  test("each BFILL and LINEAR column waits for its own next value") {
+    withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
+      checkAnswer(
+        sql("SELECT * FROM VALUES " +
+          "(TIMESTAMP_NTZ '2026-01-01 00:00:00', 1, 10, 10, 0), " +
+          "(TIMESTAMP_NTZ '2026-01-01 00:30:00', 2, NULL, NULL, NULL), " +
+          "(TIMESTAMP_NTZ '2026-01-01 01:00:00', NULL, NULL, NULL, 60), " +
+          "(TIMESTAMP_NTZ '2026-01-01 01:30:00', 4, 40, 40, NULL), " +
+          "(TIMESTAMP_NTZ '2026-01-01 02:00:00', 5, 50, 50, 120) AS t(ts, a, b, f, l) " +
+          "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES " +
+          "FILL (a BFILL, b BFILL, f FFILL, l LINEAR) IS_GENERATED) WHERE is_generated"),
+        Seq(
+          Row(ntz("2026-01-01 00:15:00"), 2, 40, 10, 15, true),
+          Row(ntz("2026-01-01 00:45:00"), 4, 40, 10, 45, true),
+          Row(ntz("2026-01-01 01:15:00"), 4, 40, 10, 75, true),
+          Row(ntz("2026-01-01 01:45:00"), 5, 50, 40, 105, true)))
+    }
+  }
+
+  test("BFILL and LINEAR wait across long runs of NULL values") {
+    withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
+      // Every 1000th row has a value, so up to 999 gaps wait for it. The values lie on the line
+      // of the time in seconds.
+      checkAnswer(
+        sql("SELECT count(*), " +
+          "count_if(b = ((unix_seconds(ts) DIV 1800 + 1) DIV 1000) * 1000 + 999), " +
+          "count_if(l = unix_seconds(ts)) FROM (" +
+          "SELECT timestamp_seconds(id * 1800) AS ts, " +
+          "CASE WHEN id % 1000 = 999 THEN id END AS b, " +
+          "CASE WHEN id % 1000 = 999 THEN id * 1800 END AS l FROM range(10000)) " +
+          "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES FILL (b BFILL, l LINEAR) " +
+          "IS_GENERATED) WHERE is_generated"),
+        // LINEAR has no value before the first row with a value.
+        Row(9999, 9999, 9000))
+    }
+  }
+
+  test("LINEAR on integers and DECIMAL rounds the exact value once, half away from zero") {
+    withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
+      def linear(columnType: String, v1: String, v2: String, minutes: Int): Seq[Row] =
+        sql(s"SELECT v FROM VALUES (TIMESTAMP_NTZ '2026-01-01 00:00:00', CAST($v1 AS " +
+          s"$columnType)), (TIMESTAMP_NTZ '2026-01-01 00:00:00' + INTERVAL $minutes MINUTES, " +
+          s"CAST($v2 AS $columnType)) AS t(ts, v) GAP FILL (ORDER BY ts " +
+          "BIN WIDTH INTERVAL 15 MINUTES FILL (v LINEAR) IS_GENERATED) " +
+          "WHERE is_generated ORDER BY ts").collect().toSeq
+      Seq("TINYINT", "SMALLINT", "INT", "BIGINT").foreach { columnType =>
+        // 0.25, 0.5 and 0.75, then -0.25, -0.5 and -0.75.
+        assert(linear(columnType, "0", "1", 60).map(_.get(0).toString) == Seq("0", "1", "1"))
+        assert(linear(columnType, "0", "-1", 60).map(_.get(0).toString) == Seq("0", "-1", "-1"))
+        // The whole value is rounded, not the step from the first value. -0.5 is -1.
+        assert(linear(columnType, "-2", "1", 30).map(_.get(0).toString) == Seq("-1"))
       }
+      // The difference of the values does not fit in a BIGINT.
+      assert(linear("BIGINT", "-9223372036854775808", "9223372036854775807", 30) ==
+        Seq(Row(-1L)))
+      assert(linear("DECIMAL(10, 2)", "1.00", "2.01", 30) == Seq(Row(new JBigDecimal("1.51"))))
+      // The exact value is 1000000 / 2000001, a bit less than one half. A DECIMAL division would
+      // round it to 0.500000 first and then to 1.
+      checkAnswer(
+        sql("SELECT v FROM VALUES (TIMESTAMP_NTZ '2026-01-01 00:00:00', CAST(0 AS " +
+          "DECIMAL(38, 0))), (TIMESTAMP_NTZ '2026-01-01 00:00:00' + INTERVAL 2000001 " +
+          "MICROSECONDS, CAST(1000000 AS DECIMAL(38, 0))) AS t(ts, v) GAP FILL (ORDER BY ts " +
+          "BIN WIDTH INTERVAL 1 MICROSECOND RANGE BETWEEN " +
+          "TIMESTAMP_NTZ '2026-01-01 00:00:00' + INTERVAL 1 MICROSECOND AND " +
+          "TIMESTAMP_NTZ '2026-01-01 00:00:00' + INTERVAL 2 MICROSECONDS FILL (v LINEAR))"),
+        Seq(Row(new JBigDecimal(0)), Row(new JBigDecimal(0)), Row(new JBigDecimal(1000000))))
+    }
+  }
+
+  test("LINEAR on FLOAT and DOUBLE uses one formula in DOUBLE") {
+    withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
+      def linear(columnType: String, v1: String, v2: String): Seq[String] =
+        sql(s"SELECT CAST(v AS STRING) FROM VALUES (TIMESTAMP_NTZ '2026-01-01 00:00:00', " +
+          s"CAST($v1 AS $columnType)), (TIMESTAMP_NTZ '2026-01-01 00:21:00', " +
+          s"CAST($v2 AS $columnType)) AS t(ts, v) GAP FILL (ORDER BY ts " +
+          "BIN WIDTH INTERVAL 5 MINUTES FILL (v LINEAR) IS_GENERATED) " +
+          "WHERE is_generated ORDER BY ts").collect().map(_.getString(0)).toSeq
+      val (v1, v2) = (0.1d, 0.7d)
+      val times = Seq(5L, 10L, 15L, 20L)
+      assert(linear("DOUBLE", "0.1", "0.7") ==
+        times.map(minutes => (v1 + (v2 - v1) * (minutes.toDouble / 21.0d)).toString))
+      assert(linear("FLOAT", "0.1", "0.7") == times.map { minutes =>
+        (0.1f.toDouble + (0.7f.toDouble - 0.1f.toDouble) * (minutes.toDouble / 21.0d)).toFloat
+          .toString
+      })
+      // Between two equal infinite ends the result is that infinity, as FFILL and BFILL give.
+      assert(linear("DOUBLE", "'Infinity'", "'Infinity'") == Seq.fill(4)("Infinity"))
+      // -0.0 + (-0.0 - -0.0) is 0.0.
+      assert(linear("DOUBLE", "-0.0D", "-0.0D") == Seq.fill(4)("0.0"))
+      assert(linear("FLOAT", "-0.0D", "-0.0D") == Seq.fill(4)("0.0"))
+    }
+  }
+
+  test("LINEAR counts the time in days for DATE and exactly for any time") {
+    withSQLConf(
+        SQLConf.GAP_FILL_ENABLED.key -> "true",
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      checkAnswer(
+        sql("SELECT * FROM VALUES (DATE '2026-01-01', 0), (DATE '2026-01-04', 31) AS t(d, v) " +
+          "GAP FILL (ORDER BY d BIN WIDTH INTERVAL 1 DAY FILL (v LINEAR) IS_GENERATED) " +
+          "WHERE is_generated"),
+        Seq(Row(Date.valueOf("2026-01-02"), 10, true), Row(Date.valueOf("2026-01-03"), 21, true)))
+      // The differences of the times do not fit in a long. The values lie on the line v = t.
+      checkAnswer(
+        sql("SELECT count(*), count_if(v = unix_micros(ts)), count_if(d = unix_micros(ts)) " +
+          "FROM (SELECT timestamp_micros(v) AS ts, v, CAST(v AS DECIMAL(20, 0)) AS d FROM " +
+          "VALUES (-9000000000000000000), (9000000000000000000) AS t(v)) " +
+          "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES RANGE BETWEEN " +
+          "TIMESTAMP '2026-01-01 00:00:00' AND TIMESTAMP '2026-01-01 01:00:00' " +
+          "FILL (v LINEAR, d LINEAR) IS_GENERATED) WHERE is_generated"),
+        Row(4, 4, 4))
+    }
+  }
+
+  test("BFILL and LINEAR at the range edges and with MAX GAP") {
+    withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
+      checkAnswer(
+        sql("SELECT ts, b, l, is_generated FROM VALUES " +
+          "(TIMESTAMP_NTZ '2026-01-01 00:30:00', 3, 30), " +
+          "(TIMESTAMP_NTZ '2026-01-01 01:00:00', 6, 60), " +
+          "(TIMESTAMP_NTZ '2026-01-01 03:00:00', 9, 90) AS t(ts, b, l) " +
+          "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES " +
+          "RANGE BETWEEN TIMESTAMP_NTZ '2026-01-01 00:00:00' " +
+          "AND TIMESTAMP_NTZ '2026-01-01 03:30:00' MAX GAP INTERVAL 30 MINUTES " +
+          "FILL (b BFILL, l LINEAR) IS_GENERATED)"),
+        Seq(
+          // LINEAR gives NULL before the first value and after the last one.
+          Row(ntz("2026-01-01 00:00:00"), 3, null, true),
+          Row(ntz("2026-01-01 00:15:00"), 3, null, true),
+          Row(ntz("2026-01-01 00:30:00"), 3, 30, false),
+          Row(ntz("2026-01-01 00:45:00"), 6, 45, true),
+          Row(ntz("2026-01-01 01:00:00"), 6, 60, false),
+          // The gap to the row at 3 AM is longer than MAX GAP.
+          Row(ntz("2026-01-01 03:00:00"), 9, 90, false),
+          Row(ntz("2026-01-01 03:15:00"), null, null, true)))
+    }
+  }
+
+  test("BFILL and LINEAR read ahead in a window buffer that spills to disk") {
+    withSQLConf(
+        SQLConf.GAP_FILL_ENABLED.key -> "true",
+        SQLConf.WINDOW_EXEC_BUFFER_IN_MEMORY_THRESHOLD.key -> "1",
+        SQLConf.WINDOW_EXEC_BUFFER_SPILL_THRESHOLD.key -> "100",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      // The buffer of the series spills every 100 rows. A row every 30 minutes and a value at
+      // every tenth row, so the added row after row i reads up to 10 rows ahead. Its LINEAR value
+      // is i + 0.5, rounded half away from zero.
+      val df = sql("SELECT count(*), count_if(b = IF(i % 10 = 9, i + 10, i - i % 10 + 9)), " +
+        "count_if(l = i + 1), count_if(l IS NULL AND i < 9) FROM (SELECT *, " +
+        "unix_seconds(ts) DIV 1800 AS i FROM (SELECT timestamp_seconds(id * 1800) AS ts, " +
+        "IF(id % 10 = 9, id, NULL) AS b, IF(id % 10 = 9, id, NULL) AS l FROM range(1000)) " +
+        "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES FILL (b BFILL, l LINEAR) " +
+        "IS_GENERATED) WHERE is_generated)")
+      checkAnswer(df, Row(999L, 999L, 990L, 9L))
+      val spilled = df.queryExecution.executedPlan.collectFirst {
+        case w: WindowExec => w.metrics("spillSize").value
+      }.get
+      assert(spilled > 0)
     }
   }
 
@@ -2109,7 +2280,7 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
       "('b', TIMESTAMP '2026-01-01 00:45:00', 13, 'b3', NULL, NULL, array(13, NULL), 13, 13), " +
       "(NULL, TIMESTAMP '2026-01-01 00:20:00', 5, 'np', 5.00, 5.0, NULL, 5, 5) " +
       "AS t(p, ts, i, s, d, x, arr, c, n)"
-    val fill = "FILL (i FFILL, s FFILL, d FFILL, x FFILL, arr FFILL, c CONSTANT 0)"
+    val fill = "FILL (i LINEAR, s FFILL, d LINEAR, x BFILL, arr BFILL, c CONSTANT 0)"
     val days = "SELECT * FROM VALUES ('a', TIMESTAMP '2026-03-06 12:00:00', 1, 'a6'), " +
       "('a', TIMESTAMP '2026-03-11 12:00:00', 6, 'a11'), " +
       "('b', TIMESTAMP '2026-03-07 23:30:00', 2, NULL) AS t(p, ts, i, s)"
@@ -2125,13 +2296,13 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
         s"AND TIMESTAMP '2026-01-01 04:00:00' MAX GAP INTERVAL 1 HOUR $fill IS_GENERATED)",
       s"SELECT * FROM (SELECT p, CAST(ts AS TIMESTAMP_NTZ) AS ts, i, s, x FROM ($input)) " +
         "GAP FILL (PARTITION BY p ORDER BY ts BIN WIDTH INTERVAL 20 MINUTES " +
-        "ALIGN TO TIMESTAMP_NTZ '2026-01-01 00:05:00' FILL (i FFILL, s FFILL, x FFILL) BIN_START)",
+        "ALIGN TO TIMESTAMP_NTZ '2026-01-01 00:05:00' FILL (i LINEAR, s BFILL, x FFILL) BIN_START)",
       // Day bins follow the calendar days of the session time zone across a daylight saving change.
       s"SELECT * FROM ($days) GAP FILL (PARTITION BY p ORDER BY ts BIN WIDTH INTERVAL 1 DAY " +
-        "FILL (i FFILL, s FFILL) BIN_START IS_GENERATED)",
+        "FILL (i LINEAR, s FFILL) BIN_START IS_GENERATED)",
       s"SELECT * FROM ($dates) GAP FILL (ORDER BY dt BIN WIDTH INTERVAL 1 DAY " +
         "RANGE BETWEEN DATE '2025-12-30' AND DATE '2026-01-08' MAX GAP INTERVAL 3 DAYS " +
-        "FILL (v CONSTANT -1, s FFILL) BIN_START IS_GENERATED)",
+        "FILL (v LINEAR, s BFILL) BIN_START IS_GENERATED)",
       // An aggregate in the same stage takes every row, so the loop over the rows of an input
       // row never stops in the middle.
       s"SELECT p, count(*), count(i), sum(i), max(s), sum(d), sum(x), count(c), count(n) " +
@@ -2519,25 +2690,25 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
   test("GAP FILL on a time that the optimizer turns into a constant") {
     withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
       // Every row has the same time, so the window order is a constant. Only one row of a time
-      // has a value, so the FFILL value is fixed.
-      val query = "SELECT * FROM (SELECT p, TIMESTAMP_NTZ '2026-01-01 00:07:00' AS ts, v FROM " +
-        "VALUES ('a', 1), ('a', NULL), ('b', NULL) AS t(p, v)) GAP FILL (PARTITION BY p " +
-        "ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES RANGE BETWEEN " +
+      // has a value, so the FFILL and BFILL values are fixed.
+      val query = "SELECT * FROM (SELECT p, TIMESTAMP_NTZ '2026-01-01 00:07:00' AS ts, v, " +
+        "v AS w FROM VALUES ('a', 1), ('a', NULL), ('b', NULL) AS t(p, v)) GAP FILL (" +
+        "PARTITION BY p ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES RANGE BETWEEN " +
         "TIMESTAMP_NTZ '2026-01-01 00:00:00' AND TIMESTAMP_NTZ '2026-01-01 00:45:00' " +
-        "FILL (v FFILL) IS_GENERATED)"
+        "FILL (v FFILL, w BFILL) IS_GENERATED)"
       // The generated code reads the constant time as a literal.
       codegenModes.foreach { mode =>
         withSQLConf(mode: _*) {
           checkAnswer(sql(query), Seq(
-            Row("a", ntz("2026-01-01 00:00:00"), null, true),
-            Row("a", ntz("2026-01-01 00:07:00"), 1, false),
-            Row("a", ntz("2026-01-01 00:07:00"), null, false),
-            Row("a", ntz("2026-01-01 00:15:00"), 1, true),
-            Row("a", ntz("2026-01-01 00:30:00"), 1, true),
-            Row("b", ntz("2026-01-01 00:00:00"), null, true),
-            Row("b", ntz("2026-01-01 00:07:00"), null, false),
-            Row("b", ntz("2026-01-01 00:15:00"), null, true),
-            Row("b", ntz("2026-01-01 00:30:00"), null, true)))
+            Row("a", ntz("2026-01-01 00:00:00"), null, 1, true),
+            Row("a", ntz("2026-01-01 00:07:00"), 1, 1, false),
+            Row("a", ntz("2026-01-01 00:07:00"), null, null, false),
+            Row("a", ntz("2026-01-01 00:15:00"), 1, null, true),
+            Row("a", ntz("2026-01-01 00:30:00"), 1, null, true),
+            Row("b", ntz("2026-01-01 00:00:00"), null, null, true),
+            Row("b", ntz("2026-01-01 00:07:00"), null, null, false),
+            Row("b", ntz("2026-01-01 00:15:00"), null, null, true),
+            Row("b", ntz("2026-01-01 00:30:00"), null, null, true)))
         }
       }
       // The optimizer puts the constant into both expressions.
@@ -2548,6 +2719,36 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
       }.get)
       assert(generateOf(df.queryExecution.optimizedPlan).generator
         .asInstanceOf[GapFillRows].timeColumn.foldable)
+    }
+  }
+
+  test("filters on a CTE read twice and on a partition keep BFILL and LINEAR right") {
+    withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
+      withTable("readings_bl") {
+        sql("CREATE TABLE readings_bl USING parquet AS SELECT * FROM VALUES " +
+          "('a', TIMESTAMP_NTZ '2026-01-01 00:00:00', 0), " +
+          "('a', TIMESTAMP_NTZ '2026-01-01 00:15:00', NULL), " +
+          "('a', TIMESTAMP_NTZ '2026-01-01 01:00:00', 40), " +
+          "('b', TIMESTAMP_NTZ '2026-01-01 00:00:00', 8) AS t(p, ts, v)")
+        val gapFilled = "SELECT * FROM readings_bl GAP FILL (PARTITION BY p ORDER BY ts " +
+          "BIN WIDTH INTERVAL 15 MINUTES FILL (v LINEAR) IS_GENERATED)"
+        // The filter on the partition goes below the window, and the next value of a is still
+        // the one at 1 AM.
+        checkAnswer(sql(s"SELECT ts, v FROM ($gapFilled) WHERE p = 'a' AND is_generated"),
+          Seq(Row(ntz("2026-01-01 00:30:00"), 20), Row(ntz("2026-01-01 00:45:00"), 30)))
+        // Each reference of the CTE has its own filter, so the CTE gets their disjunction.
+        checkAnswer(
+          sql(s"WITH g AS ($gapFilled) SELECT p, v FROM g WHERE p = 'b' " +
+            "UNION ALL SELECT p, v FROM g WHERE v = 30"),
+          Seq(Row("b", 8), Row("a", 30)))
+        checkAnswer(
+          sql("SELECT ts, v FROM readings_bl GAP FILL (PARTITION BY p ORDER BY ts " +
+            "BIN WIDTH INTERVAL 15 MINUTES FILL (v BFILL)) WHERE p = 'a' AND v = 40"),
+          Seq(
+            Row(ntz("2026-01-01 00:30:00"), 40),
+            Row(ntz("2026-01-01 00:45:00"), 40),
+            Row(ntz("2026-01-01 01:00:00"), 40)))
+      }
     }
   }
 }

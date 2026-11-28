@@ -20,13 +20,13 @@ package org.apache.spark.sql.execution.window
 import java.io.Closeable
 import java.util
 
-import org.apache.spark.SparkUnsupportedOperationException
+import org.apache.spark.{SparkException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.BindReferences.bindReferences
 import org.apache.spark.sql.catalyst.expressions.aggregate.NoOp
-import org.apache.spark.sql.catalyst.util.GapFillBins
-import org.apache.spark.sql.catalyst.util.LinearInterpolation
+import org.apache.spark.sql.catalyst.plans.logical.GapFillMethod
+import org.apache.spark.sql.catalyst.util.{GapFillBins, LinearInterpolation}
 import org.apache.spark.sql.execution.ExternalAppendOnlyUnsafeRowArray
 import org.apache.spark.sql.types.DateType
 import org.apache.spark.util.ArrayImplicits._
@@ -939,12 +939,13 @@ final class InterpolateWindowFunctionFrame(
 /**
  * The frame of [[GapFillNeighbors]], the window function of GAP FILL. It computes the struct of
  * each row of a partition in one pass in the window order, where the rows without a time come
- * first. It computes `next_time`, `first` and the `last_k` field of each FFILL column, which is
- * all that FFILL reads. It computes no other field, because the planner rejects BFILL and LINEAR.
- * An iterator one row ahead gives the time of the next row, so each row is read a fixed number of
- * times, also when the buffer has spilled. Only rows with a time give values. The value fields of
- * a row next to which GAP FILL adds no row are NULL, because [[GapFillRows]] reads them only when
- * it adds rows next to the row.
+ * first. It computes `next_time`, `first` and every value field of each FFILL, BFILL and LINEAR
+ * column, in the layout of [[GapFillNeighbors]]. An iterator one row ahead gives the time of the
+ * next row, and each BFILL or LINEAR column has an iterator that only moves forward and finds the
+ * next non-NULL value. So each row is read a fixed number of times, also when the buffer has
+ * spilled. Only rows with a time give values. The value fields of a row next to which GAP FILL
+ * adds no row are NULL, because [[GapFillRows]] reads them only when it adds rows next to the
+ * row, and then no iterator moves for them.
  *
  * @param target to write results to.
  * @param ordinal the position in `target` of the result of the first function.
@@ -966,26 +967,47 @@ final class GapFillNeighborsWindowFunctionFrame(
   // query context. When addsRows catches an overflow, the generator raises it for the same row.
   private[this] val bins = GapFillBins(timeType, function.binWidth, function.alignTo,
     function.rangeStart, function.rangeEnd, function.maxGap, function.timeZoneId)
-  private[this] val numColumns = function.valueColumns.length
+  private[this] val methods = function.fillMethods.toArray
+  private[this] val numColumns = methods.length
   private[this] val types = function.valueColumns.map(_.dataType).toArray
   private[this] val timeIsDate = bins.isDate
   private[this] val result = new GenericInternalRow(function.dataType.length)
   // The first field of each value column in the result struct.
   private[this] val resultFields = GapFillNeighbors.firstValueFields(function.fillMethods)
+  // The end of the fields of each value column. Every column of the frame has fields, so they end
+  // at the first field of the next column, or at the end of the struct for the last column.
+  private[this] val resultFieldEnds = resultFields.drop(1) :+ function.dataType.length
 
   // The time and every value of a row, in the layout of a row that GapFillRows makes: the time at
   // GapFillRows.TIME_FIELD and each value at GapFillRows.valueField. The time of the row ahead is
-  // also at GapFillRows.TIME_FIELD.
+  // also at GapFillRows.TIME_FIELD. For each column, the time and the value of a row ahead have
+  // the same layout with that column alone, so the value is at aheadValueField.
   private[this] val rowInputs =
     newMutableProjection(function.timeColumn +: function.valueColumns, inputSchema)
   private[this] val aheadTime = newMutableProjection(Seq(function.timeColumn), inputSchema)
+  private[this] val aheadInputs = function.valueColumns.map { value =>
+    newMutableProjection(Seq(function.timeColumn, value), inputSchema)
+  }.toArray
+  private[this] val aheadValueField = GapFillRows.valueField(0)
 
+  private[this] var input: ExternalAppendOnlyUnsafeRowArray = _
   private[this] var ahead: Iterator[UnsafeRow] = _
   private[this] var previousTimeIsNull = true
-  // The last non-NULL value of each column so far.
+
+  // For each FFILL or LINEAR column, the last non-NULL value so far and its time.
   private[this] val last = new Array[Any](numColumns)
+  private[this] val lastTime = new Array[Long](numColumns)
+
+  // For each BFILL or LINEAR column, the first non-NULL value after the current row and its time,
+  // the index of its row, and the iterator that found it with the index of the row it reads next.
+  private[this] val next = new Array[Any](numColumns)
+  private[this] val nextTime = new Array[Long](numColumns)
+  private[this] val nextIndex = new Array[Int](numColumns)
+  private[this] val nextIterators = new Array[Iterator[UnsafeRow]](numColumns)
+  private[this] val nextIteratorIndex = new Array[Int](numColumns)
 
   override def prepare(rows: ExternalAppendOnlyUnsafeRowArray): Unit = {
+    input = rows
     ahead = rows.generateIterator()
     if (ahead.hasNext) {
       ahead.next()
@@ -994,24 +1016,74 @@ final class GapFillNeighborsWindowFunctionFrame(
     var column = 0
     while (column < numColumns) {
       last(column) = null
+      next(column) = null
+      nextIndex(column) = -1
+      nextIteratorIndex(column) = 0
+      column += 1
+    }
+    // The last row of the previous partition closed its BFILL and LINEAR iterators, unless the
+    // partition was left before its last row was written.
+    closeNextIterators()
+  }
+
+  /**
+   * Closes the BFILL and LINEAR iterators. Such an iterator often stops before the end of its
+   * partition. When the partition has spilled, closing it releases its spill readers.
+   */
+  private[this] def closeNextIterators(): Unit = {
+    var column = 0
+    while (column < numColumns) {
+      nextIterators(column) match {
+        case closeable: Closeable => closeable.close()
+        case _ =>
+      }
+      nextIterators(column) = null
       column += 1
     }
   }
 
-  // A DATE time is a number of days.
   private[this] def time(row: InternalRow, at: Int): Long =
     if (timeIsDate) row.getInt(at) else row.getLong(at)
 
+  private[this] def setTime(field: Int, value: Long): Unit =
+    if (timeIsDate) result.setInt(field, value.toInt) else result.setLong(field, value)
+
+  /** Finds the first non-NULL value of `column` after the row at `index`, if not found yet. */
+  private[this] def findNext(column: Int, index: Int): Unit = {
+    if (nextIndex(column) <= index) {
+      if (nextIterators(column) == null) {
+        // No row up to the current one can give the next value, so the iterator starts after it.
+        nextIterators(column) = input.generateIterator(startIndex = index + 1)
+        nextIteratorIndex(column) = index + 1
+      }
+      val iterator = nextIterators(column)
+      while (nextIteratorIndex(column) <= index && iterator.hasNext) {
+        iterator.next()
+        nextIteratorIndex(column) += 1
+      }
+      next(column) = null
+      nextIndex(column) = Int.MaxValue
+      while (next(column) == null && iterator.hasNext) {
+        val inputs = aheadInputs(column)(iterator.next())
+        nextIteratorIndex(column) += 1
+        if (!inputs.isNullAt(GapFillRows.TIME_FIELD) && !inputs.isNullAt(aheadValueField)) {
+          next(column) = InternalRow.copyValue(inputs.get(aheadValueField, types(column)))
+          nextTime(column) = time(inputs, GapFillRows.TIME_FIELD)
+          nextIndex(column) = nextIteratorIndex(column) - 1
+        }
+      }
+    }
+  }
+
   override def write(index: Int, current: InternalRow): Unit = {
     val inputs = rowInputs(current)
-    val nextTime = if (ahead.hasNext) aheadTime(ahead.next()) else null
-    val isLast = nextTime == null || nextTime.isNullAt(GapFillRows.TIME_FIELD)
-    val next = if (isLast) 0L else time(nextTime, GapFillRows.TIME_FIELD)
+    val nextRow = if (ahead.hasNext) aheadTime(ahead.next()) else null
+    val isLast = nextRow == null || nextRow.isNullAt(GapFillRows.TIME_FIELD)
+    val nextRowTime = if (isLast) 0L else time(nextRow, GapFillRows.TIME_FIELD)
     if (isLast) {
       result.setNullAt(GapFillNeighbors.NEXT_TIME_FIELD)
     } else {
-      result.update(
-        GapFillNeighbors.NEXT_TIME_FIELD, nextTime.get(GapFillRows.TIME_FIELD, timeType))
+      setTime(GapFillNeighbors.NEXT_TIME_FIELD, nextRowTime)
     }
     val first = previousTimeIsNull
     result.setBoolean(GapFillNeighbors.FIRST_FIELD, first)
@@ -1019,24 +1091,52 @@ final class GapFillNeighborsWindowFunctionFrame(
     // Only the value fields below read `adds`, so a frame without value columns, as when every
     // fill is NULL or CONSTANT, does not search the grid. It has no last value to keep either.
     val adds = numColumns > 0 && !inputs.isNullAt(GapFillRows.TIME_FIELD) && {
+      val rowTime = time(inputs, GapFillRows.TIME_FIELD)
       var column = 0
       while (column < numColumns) {
         val field = GapFillRows.valueField(column)
-        if (!inputs.isNullAt(field)) {
+        if (methods(column) != GapFillMethod.BackwardFill && !inputs.isNullAt(field)) {
           last(column) = InternalRow.copyValue(inputs.get(field, types(column)))
+          lastTime(column) = rowTime
         }
         column += 1
       }
-      bins.addsRows(time(inputs, GapFillRows.TIME_FIELD), first, next, isLast)
+      bins.addsRows(rowTime, first, nextRowTime, isLast)
     }
-    // TODO(SPARK-62458): compute the fields of BFILL and LINEAR. This loop writes the last value
-    // into the first field of each column, which is right only for FFILL.
     var column = 0
     while (column < numColumns) {
-      if (adds) {
-        result.update(resultFields(column), last(column))
+      val firstField = resultFields(column)
+      if (!adds) {
+        var ordinal = firstField
+        while (ordinal < resultFieldEnds(column)) {
+          result.setNullAt(ordinal)
+          ordinal += 1
+        }
       } else {
-        result.setNullAt(resultFields(column))
+        methods(column) match {
+          case GapFillMethod.ForwardFill => result.update(firstField, last(column))
+          case GapFillMethod.BackwardFill =>
+            findNext(column, index)
+            result.update(firstField, next(column))
+          case GapFillMethod.Linear =>
+            findNext(column, index)
+            result.update(firstField, last(column))
+            if (last(column) == null) {
+              result.setNullAt(firstField + GapFillNeighbors.LAST_TIME_OFFSET)
+            } else {
+              setTime(firstField + GapFillNeighbors.LAST_TIME_OFFSET, lastTime(column))
+            }
+            result.update(firstField + GapFillNeighbors.NEXT_OFFSET, next(column))
+            if (next(column) == null) {
+              result.setNullAt(firstField + GapFillNeighbors.NEXT_TIME_OFFSET)
+            } else {
+              setTime(firstField + GapFillNeighbors.NEXT_TIME_OFFSET, nextTime(column))
+            }
+          // A NULL or CONSTANT column reads no value around its row, so it is not in the frame.
+          case GapFillMethod.Null | _: GapFillMethod.Constant =>
+            throw SparkException.internalError(
+              s"The GAP FILL frame has no ${methods(column)} column.")
+        }
       }
       column += 1
     }
@@ -1044,6 +1144,11 @@ final class GapFillNeighborsWindowFunctionFrame(
     while (i < functions.length) {
       target.update(ordinal + i, result)
       i += 1
+    }
+    // After the last row of the partition, no BFILL or LINEAR iterator is needed. Closing them
+    // here releases their spill readers before the window operator buffers the next partition.
+    if (index + 1L == input.length) {
+      closeNextIterators()
     }
   }
 

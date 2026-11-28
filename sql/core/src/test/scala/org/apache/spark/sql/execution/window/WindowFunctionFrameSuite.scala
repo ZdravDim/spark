@@ -18,16 +18,20 @@
 package org.apache.spark.sql.execution.window
 
 import java.lang.management.ManagementFactory
+import java.time.Duration
+
+import scala.collection.mutable.ArrayBuffer
 
 import com.sun.management.UnixOperatingSystemMXBean
 
 import org.apache.spark.{LocalSparkContext, SparkConf, SparkContext, SparkException, SparkFunSuite}
 import org.apache.spark.internal.config.UNSAFE_SORTER_SPILL_READ_AHEAD_ENABLED
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, GenericInternalRow, InterpolateBFill, InterpolateFFill, InterpolateFunction, InterpolateLinear, Lag, Literal, MutableProjection, NamedExpression, NthValue, OffsetWindowFunction, SortOrder, SpecificInternalRow, UnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, GapFillNeighbors, GenericInternalRow, InterpolateBFill, InterpolateFFill, InterpolateFunction, InterpolateLinear, Lag, Literal, MutableProjection, NamedExpression, NthValue, OffsetWindowFunction, SortOrder, SpecificInternalRow, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.plans.logical.GapFillMethod
 import org.apache.spark.sql.execution.ExternalAppendOnlyUnsafeRowArray
 import org.apache.spark.sql.execution.metric.SQLMetric
-import org.apache.spark.sql.types.{DataType, DateType, IntegerType}
+import org.apache.spark.sql.types.{DataType, DateType, IntegerType, TimestampNTZType}
 
 /**
  * Tests for the window partition-size guard. Most frames track the per-row index and window
@@ -289,11 +293,56 @@ class WindowFunctionFrameSuite extends SparkFunSuite with LocalSparkContext {
     // left open would keep those files open until the task ended.
     assert(openedFiles < spilledPartitions, s"the frame left $openedFiles more files open")
   }
+
+  test("a GAP FILL frame closes its spill readers when the last row is written") {
+    assume(openFileCount().isDefined, "needs a JVM that counts its open files")
+    // Without read-ahead, each spill reader holds one open file and no extra thread.
+    sc = new SparkContext("local", "WindowFunctionFrameSuite",
+      new SparkConf(false).set(UNSAFE_SORTER_SPILL_READ_AHEAD_ENABLED, false))
+    // One task, since a task closes the spill readers that are still open only when it ends.
+    val openedFiles = sc.parallelize(Seq(0), 1)
+      .mapPartitions(_ => Iterator.single(gapFillBFillWithoutNextPartition()))
+      .collect().head
+    // The partition spills into about 20 files, and the BFILL scan stops in the first one. The
+    // frame must release its readers after the last row, before any next partition is prepared.
+    assert(openedFiles < 5, s"the frame left $openedFiles more files open")
+  }
+
+  test("a GAP FILL frame closes the spill readers of a partition it leaves early") {
+    assume(openFileCount().isDefined, "needs a JVM that counts its open files")
+    // Without read-ahead, each spill reader holds one open file and no extra thread.
+    sc = new SparkContext("local", "WindowFunctionFrameSuite",
+      new SparkConf(false).set(UNSAFE_SORTER_SPILL_READ_AHEAD_ENABLED, false))
+    // One task, since a task closes the spill readers that are still open only when it ends.
+    val (fills, openedFiles) = sc.parallelize(Seq(0), 1)
+      .mapPartitions(_ => Iterator.single(spilledGapFillBFill()))
+      .collect().head
+    // The gap after the first row of each partition is filled from the second row.
+    assert(fills.forall(_ == 1))
+    // Each partition spills into several files, and the BFILL scan stops in the first one. Readers
+    // left open would keep those files open until the task ended.
+    assert(openedFiles < spilledPartitions, s"the frame left $openedFiles more files open")
+  }
+
+  test("a GAP FILL frame starts its BFILL and LINEAR scans after the row that needs them") {
+    sc = new SparkContext("local", "WindowFunctionFrameSuite", new SparkConf(false))
+    val (fills, starts) = sc.parallelize(Seq(0), 1)
+      .mapPartitions(_ => Iterator.single(gapFillLateGap()))
+      .collect().head
+    // Only row 150 is followed by a gap. Both columns are NULL in rows 151 to 154, so both scans
+    // find row 155. The fields are the BFILL value, then the last value and time and the next
+    // value and time of LINEAR.
+    assert(fills(150) == Seq(155, 150, 150 * minute, 155, 164 * minute))
+    assert(fills.zipWithIndex.forall { case (row, i) => i == 150 || row.forall(_ == null) })
+    // Each scan starts at the row after row 150, not at the first row of the partition.
+    assert(starts == Seq(151, 151))
+  }
 }
 
 object WindowFunctionFrameSuite {
   val spilledPartitions = 20
   val spilledRows = 50
+  val minute: Long = Duration.ofMinutes(1).toNanos / 1000
 
   def openFileCount(): Option[Long] = ManagementFactory.getOperatingSystemMXBean match {
     case unix: UnixOperatingSystemMXBean => Some(unix.getOpenFileDescriptorCount)
@@ -372,6 +421,152 @@ object WindowFunctionFrameSuite {
         assert(result.getInt(0) == (if (i == 0) 1 else i), s"row $i")
       }
       openFileCount().get - before
+    } finally {
+      rows.clear()
+    }
+  }
+
+  /**
+   * Computes the GAP FILL window function of `spilledPartitions` partitions of `spilledRows` rows
+   * with one BFILL column, in one buffer that spills every 10 rows. Only the first row of each
+   * partition is followed by a gap, so the BFILL scan stops at the second row. Returns the BFILL
+   * value of the first row of each partition, and how many more files the JVM has open after the
+   * frame moved past the last partition than before the first one, while the task still runs.
+   */
+  def spilledGapFillBFill(): (Seq[Int], Long) = {
+    val t = AttributeReference("t", TimestampNTZType)()
+    val v = AttributeReference("v", IntegerType)()
+    val function = GapFillNeighbors(t, Seq(v), Seq(GapFillMethod.BackwardFill),
+      binWidth = Literal(Duration.ofMinutes(1)), alignTo = Literal(0L, TimestampNTZType),
+      rangeStart = None, rangeEnd = None, maxGap = None, timeZoneId = None)
+    val result = new SpecificInternalRow(Seq(function.dataType))
+    val frame = new GapFillNeighborsWindowFunctionFrame(result, 0, Array(function), Seq(t, v),
+      (expressions, schema) => MutableProjection.create(expressions, schema))
+    val rows = new ExternalAppendOnlyUnsafeRowArray(1, Long.MaxValue, 10, Long.MaxValue)
+    val toUnsafeRow = UnsafeProjection.create(Array[DataType](TimestampNTZType, IntegerType))
+    val before = openFileCount().get
+    try {
+      val fills = (0 until spilledPartitions).map { _ =>
+        rows.clear()
+        (0 until spilledRows).foreach { i =>
+          // A gap of 10 minutes after the first row, then one row each minute.
+          val time = if (i == 0) 0L else (9 + i) * minute
+          rows.add(toUnsafeRow(new GenericInternalRow(Array[Any](time, i))))
+        }
+        frame.prepare(rows)
+        val iterator = rows.generateIterator()
+        (0 until spilledRows).map { i =>
+          frame.write(i, iterator.next())
+          // The struct holds the time of the next row, whether the row is the first one, and
+          // the BFILL value.
+          val struct = result.getStruct(0, function.dataType.length)
+          val bfill = GapFillNeighbors.firstValueFields(function.fillMethods).head
+          if (struct.isNullAt(bfill)) -1 else struct.getInt(bfill)
+        }.head
+      }
+      // Move the frame past the last partition, as the window operator does for the next one.
+      rows.clear()
+      frame.prepare(rows)
+      (fills, openFileCount().get - before)
+    } finally {
+      rows.clear()
+    }
+  }
+
+  /**
+   * Computes the GAP FILL window function of one partition of 200 rows with one BFILL column, in
+   * a buffer that spills every 10 rows. Only the first row is followed by a gap. Returns how many
+   * more files the JVM has open after the last row is written than before the partition was
+   * buffered, while the task still runs and before any next partition is prepared.
+   */
+  def gapFillBFillWithoutNextPartition(): Long = {
+    val t = AttributeReference("t", TimestampNTZType)()
+    val v = AttributeReference("v", IntegerType)()
+    val function = GapFillNeighbors(t, Seq(v), Seq(GapFillMethod.BackwardFill),
+      binWidth = Literal(Duration.ofMinutes(1)), alignTo = Literal(0L, TimestampNTZType),
+      rangeStart = None, rangeEnd = None, maxGap = None, timeZoneId = None)
+    val result = new SpecificInternalRow(Seq(function.dataType))
+    val frame = new GapFillNeighborsWindowFunctionFrame(result, 0, Array(function), Seq(t, v),
+      (expressions, schema) => MutableProjection.create(expressions, schema))
+    val rows = new ExternalAppendOnlyUnsafeRowArray(1, Long.MaxValue, 10, Long.MaxValue)
+    val toUnsafeRow = UnsafeProjection.create(Array[DataType](TimestampNTZType, IntegerType))
+    val numRows = 200
+    val before = openFileCount().get
+    try {
+      (0 until numRows).foreach { i =>
+        // A gap of 10 minutes after the first row, then one row each minute.
+        val time = if (i == 0) 0L else (9 + i) * minute
+        rows.add(toUnsafeRow(new GenericInternalRow(Array[Any](time, i))))
+      }
+      assert(rows.spillSize > 0, "the partition did not spill")
+      frame.prepare(rows)
+      val iterator = rows.generateIterator()
+      (0 until numRows).foreach { i =>
+        frame.write(i, iterator.next())
+        if (i == 0) {
+          // The struct holds the time of the next row, whether the row is the first one, and
+          // the BFILL value, which is the value of the second row.
+          val bfill = GapFillNeighbors.firstValueFields(function.fillMethods).head
+          assert(result.getStruct(0, function.dataType.length).getInt(bfill) == 1)
+        }
+      }
+      openFileCount().get - before
+    } finally {
+      rows.clear()
+    }
+  }
+
+  /**
+   * Computes the GAP FILL window function of one partition of 200 rows with one BFILL and one
+   * LINEAR column, in a buffer that spills every 10 rows. Only row 150 is followed by a gap, and
+   * both columns are NULL in rows 151 to 154. Returns the BFILL and LINEAR fields of each row, and
+   * the start row of each iterator that the frame creates after it is prepared.
+   */
+  def gapFillLateGap(): (Seq[Seq[Any]], Seq[Int]) = {
+    val t = AttributeReference("t", TimestampNTZType)()
+    val v = AttributeReference("v", IntegerType)()
+    val w = AttributeReference("w", IntegerType)()
+    val function = GapFillNeighbors(t, Seq(v, w),
+      Seq(GapFillMethod.BackwardFill, GapFillMethod.Linear),
+      binWidth = Literal(Duration.ofMinutes(1)), alignTo = Literal(0L, TimestampNTZType),
+      rangeStart = None, rangeEnd = None, maxGap = None, timeZoneId = None)
+    val result = new SpecificInternalRow(Seq(function.dataType))
+    val frame = new GapFillNeighborsWindowFunctionFrame(result, 0, Array(function), Seq(t, v, w),
+      (expressions, schema) => MutableProjection.create(expressions, schema))
+    val starts = ArrayBuffer[Int]()
+    // A real buffer that also records the start row of each iterator, which the result alone does
+    // not show.
+    val rows = new ExternalAppendOnlyUnsafeRowArray(1, Long.MaxValue, 10, Long.MaxValue) {
+      override def generateIterator(startIndex: Int): Iterator[UnsafeRow] = {
+        starts += startIndex
+        super.generateIterator(startIndex)
+      }
+    }
+    val toUnsafeRow =
+      UnsafeProjection.create(Array[DataType](TimestampNTZType, IntegerType, IntegerType))
+    val numRows = 200
+    try {
+      (0 until numRows).foreach { i =>
+        // One row each minute, with a gap of 10 minutes after row 150.
+        val time = (if (i <= 150) i else i + 9) * minute
+        val value = if (i > 150 && i < 155) null else Integer.valueOf(i)
+        rows.add(toUnsafeRow(new GenericInternalRow(Array[Any](time, value, value))))
+      }
+      assert(rows.spillSize > 0, "the partition did not spill")
+      val iterator = rows.generateIterator()
+      frame.prepare(rows)
+      starts.clear()
+      // The struct starts with the time of the next row and whether the row is the first one, and
+      // the value fields of both columns follow up to the end of the struct.
+      val firstValueField = GapFillNeighbors.firstValueFields(function.fillMethods).head
+      val fills = (0 until numRows).map { i =>
+        frame.write(i, iterator.next())
+        val struct = result.getStruct(0, function.dataType.length)
+        (firstValueField until function.dataType.length).map { field =>
+          if (struct.isNullAt(field)) null else struct.get(field, function.dataType(field).dataType)
+        }
+      }
+      (fills, starts.toSeq)
     } finally {
       rows.clear()
     }

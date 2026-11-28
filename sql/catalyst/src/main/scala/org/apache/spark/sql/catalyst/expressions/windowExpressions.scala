@@ -1301,11 +1301,21 @@ object GapFillNeighbors {
   /** The field of the [[GapFillNeighbors]] struct that says whether the row before has no time. */
   val FIRST_FIELD: Int = 1
 
+  /** The offset of `last_time_k` from the first field of a LINEAR column, `last_k`. */
+  val LAST_TIME_OFFSET: Int = 1
+
+  /** The offset of `next_k` from the first field of a LINEAR column. */
+  val NEXT_OFFSET: Int = 2
+
+  /** The offset of `next_time_k` from the first field of a LINEAR column. */
+  val NEXT_TIME_OFFSET: Int = 3
+
   /**
    * Returns the fields in the [[GapFillNeighbors]] struct of the value column at `columnIndex`,
    * which `method` fills and which has the type `valueType`, with times of type `timeType`. The
    * field names end in `columnIndex`. A NULL or CONSTANT column reads no value around its row, so
-   * it has no field.
+   * it has no field. The fields of a LINEAR column come in the order that [[LAST_TIME_OFFSET]],
+   * [[NEXT_OFFSET]] and [[NEXT_TIME_OFFSET]] give from `last_k`.
    */
   private def valueFields(
       method: GapFillMethod,

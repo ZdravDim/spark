@@ -20,21 +20,21 @@ package org.apache.spark.sql.catalyst.expressions
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.CollectionHasAsScala
 
-import org.apache.spark.{QueryContext, SparkException, TaskContext}
+import org.apache.spark.{QueryContext, TaskContext}
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, GeneratorBuilder, MultiAlias}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.Cast._
-import org.apache.spark.sql.catalyst.expressions.GapFillNeighbors.{FIRST_FIELD, NEXT_TIME_FIELD}
+import org.apache.spark.sql.catalyst.expressions.GapFillNeighbors.{FIRST_FIELD, LAST_TIME_OFFSET, NEXT_OFFSET, NEXT_TIME_FIELD, NEXT_TIME_OFFSET}
 import org.apache.spark.sql.catalyst.expressions.GapFillRows.{valueField, TIME_FIELD}
 import org.apache.spark.sql.catalyst.expressions.GapFillRowsIterator.{AFTER_ROWS, INPUT_ROW_DONE, INPUT_ROW_NEXT, KILL_CHECK_INTERVAL, LEADING_ROWS}
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.plans.logical.{FunctionSignature, GapFillMethod, InputParameter}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{GAP_FILL_ROWS, GENERATOR, TreePattern}
-import org.apache.spark.sql.catalyst.util.{truncatedString, ArrayData, CollationFactory, DateFormatter, GapFillBins, IntervalStringStyles, IntervalUtils, MapData, TimestampFormatter}
+import org.apache.spark.sql.catalyst.util.{truncatedString, ArrayData, CollationFactory, DateFormatter, GapFillBins, IntervalStringStyles, IntervalUtils, LinearInterpolation, MapData, TimestampFormatter}
 import org.apache.spark.sql.catalyst.util.SQLKeywordUtils._
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
@@ -596,6 +596,8 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
   private val added = new GenericInternalRow(generator.elementSchema.length)
 
   private var neighborsRow: InternalRow = _
+  // Whether each LINEAR column has a value on both sides of the rows after the input row.
+  private val linear = new Array[Boolean](numValues)
   // The stage of the rows of the current input row, one of the stages of the companion object.
   private var stage = LEADING_ROWS
   private var timeIsNull = false
@@ -687,30 +689,57 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
         if (context != null) context.killTaskIfInterrupted()
       }
       // checkAddedRows checked that every bin start of the run is between the years 1 and 9999.
-      val bin = timeValue(bins.next())
+      val binStart = bins.next()
+      val bin = timeValue(binStart)
       added.update(TIME_FIELD, bin)
       if (generator.outputBinStart) added.update(binStartIndex, bin)
+      if (stage == AFTER_ROWS) {
+        var i = 0
+        while (i < numValues) {
+          if (linear(i)) {
+            val field = fields(i)
+            added.update(valueField(i), LinearInterpolation.interpolate(values(i).dataType,
+              neighborsRow.get(field, fieldTypes(field)), timeAt(field + LAST_TIME_OFFSET),
+              neighborsRow.get(field + NEXT_OFFSET, fieldTypes(field + NEXT_OFFSET)),
+              timeAt(field + NEXT_TIME_OFFSET), binStart))
+          }
+          i += 1
+        }
+      }
       added
     }
   }
 
   private def timeValue(time: Long): Any = if (timeIsDate) time.toInt else time
 
+  // Returns the time in field `field` of `neighbors`, which is a number of days for a DATE time.
+  private def timeAt(field: Int): Long =
+    if (timeIsDate) neighborsRow.getInt(field).toLong else neighborsRow.getLong(field)
+
   /**
    * Sets the values that are the same in every added row on one side of the input row. It is
-   * called only when that side adds a row. A row before the input row has no FFILL value.
+   * called only when that side adds a row. A row before the input row has no FFILL or LINEAR
+   * value, and its BFILL value can be that of the input row, which [[row]] holds.
    */
   private def setAddedValues(afterInput: Boolean): Unit = {
     var i = 0
     while (i < numValues) {
+      linear(i) = false
       methods(i) match {
         case GapFillMethod.ForwardFill if afterInput =>
           added.update(valueField(i), neighborsRow.get(fields(i), fieldTypes(fields(i))))
-        case GapFillMethod.ForwardFill | GapFillMethod.Null => added.setNullAt(valueField(i))
+        case GapFillMethod.BackwardFill =>
+          val value = if (afterInput) null else row.get(valueField(i), values(i).dataType)
+          val next = neighborsRow.get(fields(i), fieldTypes(fields(i)))
+          added.update(valueField(i), if (value != null) value else next)
+        case GapFillMethod.Linear if afterInput =>
+          // The row of each bin computes its own value.
+          linear(i) =
+            !neighborsRow.isNullAt(fields(i)) && !neighborsRow.isNullAt(fields(i) + NEXT_OFFSET)
+          added.setNullAt(valueField(i))
+        case GapFillMethod.ForwardFill | GapFillMethod.Linear | GapFillMethod.Null =>
+          added.setNullAt(valueField(i))
         case _: GapFillMethod.Constant => added.update(valueField(i), constants(i))
-        case GapFillMethod.BackwardFill | GapFillMethod.Linear =>
-          // TODO(SPARK-62458): add the rows of BFILL and LINEAR, which the planner rejects.
-          throw SparkException.internalError(s"GAP FILL cannot add the rows of ${methods(i)}.")
       }
       i += 1
     }
