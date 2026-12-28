@@ -2383,6 +2383,38 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("FFILL, BFILL and LINEAR take no value from another partition") {
+    // Partition b starts with a NULL value, so a value kept from partition a would show in the row
+    // added at 01:15: 30 for FFILL and 75 for LINEAR. BFILL would miss the value at 01:30 if its
+    // search did not start again for partition b.
+    val query = "SELECT * FROM (SELECT k, ts, v AS f, v AS b, v FROM VALUES " +
+      "('a', TIMESTAMP_NTZ '2026-01-01 00:00:00', 0), " +
+      "('a', TIMESTAMP_NTZ '2026-01-01 00:30:00', 30), " +
+      "('b', TIMESTAMP_NTZ '2026-01-01 01:00:00', NULL), " +
+      "('b', TIMESTAMP_NTZ '2026-01-01 01:30:00', 90) AS t(k, ts, v)) " +
+      "GAP FILL (PARTITION BY k ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES " +
+      "FILL (f FFILL, b BFILL, v LINEAR) IS_GENERATED)"
+    withSQLConf(
+        SQLConf.GAP_FILL_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "1") {
+      codegenModes.foreach { mode =>
+        withSQLConf(mode: _*) {
+          val df = sql(query)
+          // One task reads both partitions, a before b, with the same window frame.
+          assert(df.queryExecution.toRdd.getNumPartitions == 1, mode)
+          checkAnswer(df, Seq(
+            Row("a", ntz("2026-01-01 00:00:00"), 0, 0, 0, false),
+            Row("a", ntz("2026-01-01 00:15:00"), 0, 30, 15, true),
+            Row("a", ntz("2026-01-01 00:30:00"), 30, 30, 30, false),
+            Row("b", ntz("2026-01-01 01:00:00"), null, null, null, false),
+            Row("b", ntz("2026-01-01 01:15:00"), null, 90, null, true),
+            Row("b", ntz("2026-01-01 01:30:00"), 90, 90, 90, false)))
+        }
+      }
+    }
+  }
+
   test("BFILL and LINEAR wait across long runs of NULL values in a buffer that spills") {
     // The TIMESTAMP grid is in the session time zone, so the zone is set.
     withSQLConf(
